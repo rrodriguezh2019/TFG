@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: tfg_vr_postgres
+    command: ["postgres", "-c", "listen_addresses=0.0.0.0"]
+    environment:
+      POSTGRES_USER: tfg
+      POSTGRES_PASSWORD: tfgpass
+      POSTGRES_DB: tfg_vr
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tfg -d tfg_vr"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgrest:
+    image: postgrest/postgrest:latest
+    container_name: tfg_vr_postgrest
+    depends_on:
+      - postgres
+    environment:
+      PGRST_DB_URI: postgres://authenticator:authpass@postgres:5432/tfg_vr
+      PGRST_DB_SCHEMA: vr
+      PGRST_DB_ANON_ROLE: web_anon
+      PGRST_SERVER_PORT: 3000
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
