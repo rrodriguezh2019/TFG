@@ -24,3 +24,9 @@ grant select on all tables in schema vr to web_anon;
 
 -- Que futuras tablas en vr también tengan SELECT por defecto
 alter default privileges in schema vr grant select on tables to web_anon;
+
+
+-- ---  Permisos para el esquema UNI ---
+grant usage on schema uni to web_anon;
+grant select on all tables in schema uni to web_anon;
+alter default privileges in schema uni grant select on tables to web_anon;

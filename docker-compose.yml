@@ -21,8 +21,11 @@ services:
   postgrest:
     image: postgrest/postgrest:latest
     container_name: tfg_vr_postgrest
+    # --- CAMBIO CLAVE AQUÍ ---
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy 
+    # -------------------------
     environment:
       PGRST_DB_URI: postgres://authenticator:authpass@postgres:5432/tfg_vr
       PGRST_DB_SCHEMAS: "vr,uni"
