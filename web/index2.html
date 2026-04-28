@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>TFG VR – Query Builder (A-Frame + PostgREST)</title>
+
+    <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+
+    <style>
+      body { margin: 0; overflow: hidden; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+      #hud { position: fixed; inset: 0; z-index: 9999; pointer-events: none; }
+      #hud-left { position: absolute; top: 14px; left: 14px; color: #e5e7eb; text-shadow: 0 2px 8px rgba(0,0,0,0.55); }
+      #hud-left h1 { margin: 0; font-size: 18px; font-weight: 700; }
+      #hud-left .sub { margin-top: 6px; font-size: 13px; color: #cbd5e1; max-width: 56vw; }
+      #hud-controls {
+        position: absolute; top: 14px; right: 14px;
+        pointer-events: auto; display: flex; gap: 8px; align-items: center;
+      }
+      .btn {
+        background: rgba(15, 23, 42, 0.86); color: #e5e7eb;
+        border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 10px;
+        padding: 10px 12px; font-weight: 800; cursor: pointer;
+      }
+      .btn:hover { background: rgba(30, 41, 59, 0.90); }
+      .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    </style>
+  </head>
+
+  <body>
+    <!-- 2-D HUD (browser convenience) -->
+    <div id="hud">
+      <div id="hud-left">
+        <h1>TFG VR – Query Builder</h1>
+        <div id="hint" class="sub">
+          Muévete con WASD · Q = bajar · E = subir · Click en tabla para seleccionarla
+        </div>
+      </div>
+      <div id="hud-controls">
+        <button id="btn-prev"   class="btn" type="button">◀ Prev</button>
+        <button id="btn-next"   class="btn" type="button">Next ▶</button>
+        <button id="btn-select" class="btn" type="button">SELECT *</button>
+        <button id="btn-qb"     class="btn" type="button">Query Builder</button>
+      </div>
+    </div>
+
+    <!-- ===== A-FRAME SCENE ===== -->
+    <a-scene
+      background="color: #0b1020"
+      raycaster="objects: .ui-clickable; recursive: true; far: 60"
+    >
+      <!-- Lights -->
+      <a-entity light="type: ambient; intensity: 0.85"></a-entity>
+      <a-entity light="type: directional; intensity: 0.65" position="2 4 3"></a-entity>
+
+      <!-- Floor -->
+      <a-plane rotation="-90 0 0" width="200" height="200"
+               color="#0b1020" material="roughness: 1"></a-plane>
+
+      <!-- ===== NAVIGATION RIG ===== -->
+      <a-entity id="rig" position="7 3 8">
+
+        <!-- Camera (browser + desktop VR) -->
+        <a-entity id="camera" camera look-controls wasd-controls="acceleration: 20"></a-entity>
+
+        <!-- Mouse cursor for browser -->
+        <a-entity
+          cursor="rayOrigin: mouse; fuse: false"
+          raycaster="objects: .ui-clickable; far: 60"
+        ></a-entity>
+
+        <!-- VR left controller -->
+        <a-entity
+          id="leftController"
+          laser-controls="hand: left"
+          raycaster="objects: .ui-clickable; far: 60; showLine: true"
+          line="color: #00E5FF; opacity: 0.6"
+        ></a-entity>
+
+        <!-- VR right controller -->
+        <a-entity
+          id="rightController"
+          laser-controls="hand: right"
+          raycaster="objects: .ui-clickable; far: 60; showLine: true"
+          line="color: #00E5FF; opacity: 0.6"
+        ></a-entity>
+
+      </a-entity><!-- /rig -->
+
+      <!-- ===== TABLE ENTITIES ===== -->
+      <a-entity id="table-estudiantes"></a-entity>
+      <a-entity id="table-profesores"></a-entity>
+      <a-entity id="table-asignaturas"></a-entity>
+      <a-entity id="table-matriculas"></a-entity>
+
+      <!-- ===== QUERY BUILDER PANEL ===== -->
+      <!-- Positioned in front of user start; made visible on demand -->
+      <a-entity id="qb-panel" position="7 3 1" visible="false">
+
+        <!-- Background panel -->
+        <a-plane
+          id="qb-bg"
+          width="20" height="13"
+          material="shader: flat; color: #0D1B2A; opacity: 0.97"
+        ></a-plane>
+
+        <!-- Title -->
+        <a-text
+          id="qb-title"
+          value="QUERY BUILDER"
+          position="0 5.8 0.05"
+          align="center"
+          color="#00E5FF"
+          width="18"
+          wrap-count="32"
+        ></a-text>
+
+        <!-- Current SQL display -->
+        <a-text
+          id="qb-sql"
+          value=""
+          position="0 4.8 0.05"
+          align="center"
+          color="#FFB700"
+          width="17"
+          wrap-count="50"
+        ></a-text>
+
+        <!-- Main options container (populated by renderQBOpciones) -->
+        <a-entity id="qb-opciones" position="0 1 0.05"></a-entity>
+
+        <!-- Extra action buttons container (OMITIR / SIGUIENTE → etc.) -->
+        <a-entity id="qb-extras" position="0 -5 0.05"></a-entity>
+
+      </a-entity><!-- /qb-panel -->
+
+      <!-- ===== MAIN SCRIPT ===== -->
+      <script>
+
+        // ============================================================
+        // CONSTANTS
+        // ============================================================
+        const API_BASE       = "http://localhost:3000";
+        const MAX_COLS       = 12;
+        const ROWS           = 8;
+        const CELL_W_DEFAULT = 1.25;
+        const CELL_H         = 0.42;
+        const PAD_X          = 0.08;
+        const PAD_Y          = 0.08;
+        const TABLE_Y        = 2.2;
+        const TABLE_Z        = -4;
+
+        // ============================================================
+        // NAVIGATION – rig + joystick + keyboard Q/E
+        // ============================================================
+        const rig    = document.querySelector("#rig");
+        let rigPos   = { x: 7, y: 3, z: 8 };
+
+        const leftJoystick  = { x: 0, y: 0 };
+        const rightJoystick = { x: 0, y: 0 };
+
+        document.querySelector("#leftController").addEventListener("axismove", (e) => {
+          leftJoystick.x = e.detail.axis[2] ?? e.detail.axis[0] ?? 0;
+          leftJoystick.y = e.detail.axis[3] ?? e.detail.axis[1] ?? 0;
+        });
+        document.querySelector("#rightController").addEventListener("axismove", (e) => {
+          rightJoystick.x = e.detail.axis[2] ?? e.detail.axis[0] ?? 0;
+          rightJoystick.y = e.detail.axis[3] ?? e.detail.axis[1] ?? 0;
+        });
+
+        // Keyboard vertical movement: Q = bajar, E = subir
+        const teclas = { subir: false, bajar: false };
+        window.addEventListener("keydown", (e) => {
+          if (e.code === "KeyE") teclas.subir = true;
+          if (e.code === "KeyQ") teclas.bajar = true;
+        });
+        window.addEventListener("keyup", (e) => {
+          if (e.code === "KeyE") teclas.subir = false;
+          if (e.code === "KeyQ") teclas.bajar = false;
+        });
+
+        setInterval(() => {
+          rigPos.x += (leftJoystick.x  || 0) * 0.1;
+          rigPos.z += (leftJoystick.y  || 0) * 0.1;
+          rigPos.y += (rightJoystick.y || 0) * 0.05;
+
+          const stepY = 0.08;
+          if (teclas.subir) rigPos.y += stepY;
+          if (teclas.bajar) rigPos.y -= stepY;
+
+          rigPos.y = Math.min(20, Math.max(0.5, rigPos.y));
+          rig.setAttribute("position", `${rigPos.x} ${rigPos.y} ${rigPos.z}`);
+        }, 30);
+
+        // ============================================================
+        // TABLE DEFINITIONS + CACHE
+        // ============================================================
+        const TABLES = [
+          { name: "estudiantes", endpoint: `${API_BASE}/estudiantes`,
+            rootId: "table-estudiantes", color: "#2563eb" },
+          { name: "profesores",  endpoint: `${API_BASE}/profesores`,
+            rootId: "table-profesores",  color: "#a855f7" },
+          { name: "asignaturas", endpoint: `${API_BASE}/asignaturas`,
+            rootId: "table-asignaturas", color: "#16a34a" },
+          { name: "matriculas",  endpoint: `${API_BASE}/matriculas`,
+            rootId: "table-matriculas",  color: "#f59e0b" },
+        ];
+
+        let selectedTable = "estudiantes";
+
+        // cache: tableName -> { rows, columns, offset, total }
+        const cache = new Map();
+        for (const t of TABLES) cache.set(t.name, { rows: [], columns: [], offset: 0, total: null });
+
+        // ============================================================
+        // SCHEMA MOCK (fallback column lists per table)
+        // ============================================================
+        const schemasMock = {
+          estudiantes: ["matricula", "nombre", "apellidos", "correoelectronico",
+                        "fecha_nacimiento", "id_carrera"],
+          profesores:  ["id_profesor", "nombre", "apellidos", "correoelectronico",
+                        "departamento", "telefono"],
+          asignaturas: ["id_asignatura", "nombre", "creditos", "id_departamento", "descripcion"],
+          matriculas:  ["matricula", "id_asignatura", "anio_academico", "nota", "convocatoria"],
+        };
+
+        // ============================================================
+        // QUERY STATE
+        // ============================================================
+        let queryState = {
+          operation:   null,   // "SELECT"
+          table:       null,
+          columns:     [],
+          wheres:      [],
+          whereValues: {},
+          orderBy:     [],
+          step:        1,
+        };
+
+        // ============================================================
+        // GENERIC HELPERS
+        // ============================================================
+        function truncate(s, n) {
+          if (s == null) return "";
+          s = String(s);
+          return s.length > n ? s.slice(0, n - 1) + "…" : s;
+        }
+
+        function clearEntity(el) {
+          while (el.firstChild) el.removeChild(el.firstChild);
+        }
+
+        function elWithTable(tag, tableName) {
+          const el = document.createElement(tag);
+          el.setAttribute("data-table", tableName);
+          return el;
+        }
+
+        function addText(parent, tableName, value, x, y, z, width, color, opacity = 1, align = "left") {
+          const t = elWithTable("a-text", tableName);
+          t.setAttribute("value",    value);
+          t.setAttribute("position", `${x} ${y} ${z}`);
+          t.setAttribute("width",    width);
+          t.setAttribute("color",    color);
+          t.setAttribute("opacity",  opacity);
+          t.setAttribute("baseline", "top");
+          t.setAttribute("align",    align);
+          parent.appendChild(t);
+          return t;
+        }
+
+        function addCell(parent, tableName, x, y, w, h, bgColor, text, textColor = "#e5e7eb") {
+          const cell = elWithTable("a-plane", tableName);
+          cell.setAttribute("position", `${x + w / 2} ${y - h / 2} 0`);
+          cell.setAttribute("width",    w);
+          cell.setAttribute("height",   h);
+          cell.setAttribute("material", `shader: flat; color: ${bgColor}; opacity: 0.96`);
+          parent.appendChild(cell);
+
+          const txt = elWithTable("a-text", tableName);
+          txt.setAttribute("value",    text);
+          txt.setAttribute("position", `${x + PAD_X} ${y - PAD_Y} 0.01`);
+          txt.setAttribute("width",    w * 1.25);
+          txt.setAttribute("color",    textColor);
+          txt.setAttribute("baseline", "top");
+          parent.appendChild(txt);
+        }
+
+        // ============================================================
+        // TABLE LAYOUT (unchanged from index.html)
+        // ============================================================
+        function buildAutoColumns(rows, maxCols) {
+          if (!rows || rows.length === 0) return [];
+          const keySet = new Set();
+          for (const r of rows.slice(0, 25)) Object.keys(r || {}).forEach(k => keySet.add(k));
+          const keys = Array.from(keySet);
+          keys.sort((a, b) => a.localeCompare(b));
+          return keys.slice(0, maxCols).map(k => ({
+            key: k, label: k, w: k.length > 14 ? 1.9 : CELL_W_DEFAULT,
+          }));
+        }
+
+        function columnsTotalWidth(columns) {
+          return (columns || []).reduce((sum, c) => sum + (c.w || CELL_W_DEFAULT), 0);
+        }
+
+        function layoutTablesFromCache() {
+          const BASE_X = 0;
+          const GAP    = 2.0;
+          const widths = TABLES.map(t => Math.max(1.0, columnsTotalWidth(cache.get(t.name)?.columns || [])));
+          const totalWidth = widths.reduce((sum, w) => sum + w, 0) + GAP * (TABLES.length - 1);
+          let xCursor = BASE_X - totalWidth / 2;
+          for (let i = 0; i < TABLES.length; i++) {
+            const t = TABLES[i];
+            const w = widths[i];
+            const x = xCursor + w / 2;
+            document.getElementById(t.rootId).setAttribute("position", `${x} ${TABLE_Y} ${TABLE_Z}`);
+            xCursor += w + GAP;
+          }
+        }
+
+        function render3DTable(root, tableName, tableColor, columns, rows, isSelected, metaText) {
+          clearEntity(root);
+          const group = elWithTable("a-entity", tableName);
+          root.appendChild(group);
+
+          const cols   = columns || [];
+          const totalW = columnsTotalWidth(cols);
+
+          if (isSelected) {
+            const hl = elWithTable("a-plane", tableName);
+            hl.setAttribute("position", `0 ${-0.45} -0.03`);
+            hl.setAttribute("width",    Math.max(1.2, totalW + 0.55));
+            hl.setAttribute("height",   (ROWS + 1) * CELL_H + 0.70);
+            hl.setAttribute("material", `shader: flat; color: ${tableColor}; opacity: 0.22`);
+            group.appendChild(hl);
+          }
+
+          addText(group, tableName, tableName, 0, 0.7, 0, 7, tableColor, 1, "center");
+
+          const bg = elWithTable("a-plane", tableName);
+          bg.setAttribute("position", `0 ${-0.45} -0.02`);
+          bg.setAttribute("width",    Math.max(1.0, totalW + 0.4));
+          bg.setAttribute("height",   (ROWS + 1) * CELL_H + 0.55);
+          bg.setAttribute("material", "shader: flat; color: #0f172a; opacity: 0.70");
+          group.appendChild(bg);
+
+          if (cols.length === 0) {
+            addText(group, tableName, "(sin columnas)", 0, 0.2, 0, 7, "#e5e7eb", 1, "center");
+            return;
+          }
+
+          let x = -totalW / 2;
+          let y = 0.35;
+          for (const c of cols) {
+            const w = c.w || CELL_W_DEFAULT;
+            addCell(group, tableName, x, y, w, CELL_H, "#111c3a", c.label, "#e5e7eb");
+            x += w;
+          }
+
+          const shown = (rows || []).slice(0, ROWS);
+          for (let r = 0; r < shown.length; r++) {
+            const row = shown[r] || {};
+            let xx = -totalW / 2;
+            const yy = 0.35 - (r + 1) * CELL_H;
+            for (const c of cols) {
+              const w   = c.w || CELL_W_DEFAULT;
+              const raw = row[c.key];
+              const cellText = (raw && typeof raw === "object")
+                ? truncate(JSON.stringify(raw), 28)
+                : truncate(raw, 28);
+              addCell(group, tableName, xx, yy, w, CELL_H, "#0b1630", cellText, "#cbd5e1");
+              xx += w;
+            }
+          }
+
+          addText(group, tableName, metaText || "", 0, -((ROWS + 1) * CELL_H) - 0.05, 0, 7, "#94a3b8", 1, "center");
+        }
+
+        function rerenderAllFromCache() {
+          for (const t of TABLES) {
+            const root = document.getElementById(t.rootId);
+            const st   = cache.get(t.name);
+            const meta = st.total == null
+              ? `offset=${st.offset} · cols=${st.columns.length}`
+              : `mostrando ${st.offset + 1}-${Math.min(st.offset + ROWS, st.total)} de ${st.total} · cols=${st.columns.length}`;
+            render3DTable(root, t.name, t.color, st.columns, st.rows, t.name === selectedTable, meta);
+          }
+        }
+
+        function updatePagerButtons() {
+          const st = cache.get(selectedTable);
+          btnPrev.disabled = st.offset <= 0;
+          btnNext.disabled = (st.total != null) ? (st.offset + ROWS >= st.total) : false;
+        }
+
+        // ============================================================
+        // DATA FETCHING (unchanged from index.html)
+        // ============================================================
+        function orderForTable(tableName) {
+          switch (tableName) {
+            case "estudiantes": return "matricula.asc";
+            case "profesores":  return "id_profesor.asc";
+            case "asignaturas": return "id_asignatura.asc";
+            case "matriculas":  return "matricula.asc,id_asignatura.asc";
+            default:            return "";
+          }
+        }
+
+        async function fetchPage(tableDef, offset) {
+          const order      = orderForTable(tableDef.name);
+          const orderQuery = order ? `&order=${encodeURIComponent(order)}` : "";
+          const url        = `${tableDef.endpoint}?limit=${ROWS}&offset=${offset}${orderQuery}`;
+          const res        = await fetch(url, { headers: { Prefer: "count=exact" } });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const rows = await res.json();
+          const cr   = res.headers.get("content-range");
+          let total  = null;
+          if (cr && cr.includes("/")) {
+            const part = cr.split("/")[1];
+            if (part && part !== "*") total = Number(part);
+          }
+          return { rows, total };
+        }
+
+        async function loadSelectedPage(newOffset) {
+          const t          = TABLES.find(x => x.name === selectedTable);
+          const st         = cache.get(selectedTable);
+          const safeOffset = Math.max(0, newOffset);
+          document.getElementById("hint").textContent = `Cargando ${selectedTable} (offset=${safeOffset})…`;
+          try {
+            const { rows, total } = await fetchPage(t, safeOffset);
+            const columns = (st.columns && st.columns.length) ? st.columns : buildAutoColumns(rows, MAX_COLS);
+            cache.set(selectedTable, { rows, columns, offset: safeOffset, total: total ?? st.total });
+            layoutTablesFromCache();
+            rerenderAllFromCache();
+            updatePagerButtons();
+            const st2 = cache.get(selectedTable);
+            document.getElementById("hint").textContent = st2.total == null
+              ? `OK: ${selectedTable} · offset=${st2.offset}`
+              : `OK: ${selectedTable} · ${st2.offset + 1}-${Math.min(st2.offset + ROWS, st2.total)} de ${st2.total}`;
+          } catch (e) {
+            console.error(e);
+            document.getElementById("hint").textContent = `ERROR cargando ${selectedTable}. Mira consola (F12).`;
+          }
+        }
+
+        function selectTable(name) {
+          selectedTable = name;
+          document.getElementById("hint").textContent =
+            `Seleccionada: ${name}. Usa Prev/Next o SELECT * (recarga página actual).`;
+          rerenderAllFromCache();
+          updatePagerButtons();
+        }
+
+        // HUD button listeners
+        const btnPrev   = document.getElementById("btn-prev");
+        const btnNext   = document.getElementById("btn-next");
+        const btnSelect = document.getElementById("btn-select");
+        const btnQB     = document.getElementById("btn-qb");
+
+        btnPrev.addEventListener("click",   () => { const st = cache.get(selectedTable); loadSelectedPage(st.offset - ROWS); });
+        btnNext.addEventListener("click",   () => { const st = cache.get(selectedTable); loadSelectedPage(st.offset + ROWS); });
+        btnSelect.addEventListener("click", () => { const st = cache.get(selectedTable); loadSelectedPage(st.offset); });
+        btnQB.addEventListener("click",     () => abrirQB());
+
+        // Click on 3-D table selects it
+        document.querySelector("a-scene").addEventListener("click", (evt) => {
+          const el        = evt.target;
+          const tableName = el && el.getAttribute && el.getAttribute("data-table");
+          if (tableName) selectTable(tableName);
+        });
+
+        // ============================================================
+        // DYNAMIC BUTTON SIZING HEURISTIC
+        // ============================================================
+        /**
+         * Given a label string, returns:
+         *   w     – box width in A-Frame units (clamped min/max)
+         *   tw    – a-text width property
+         *   wrap  – wrap-count for the a-text
+         *   ts    – text scale factor (< 1.0 for very long labels)
+         */
+        function medirBotonPorTexto(label, opts = {}) {
+          const {
+            minW     = 3.0,
+            maxW     = 6.4,
+            charW    = 0.22,    // approx A-Frame units per character
+            padding  = 1.2,     // total lateral padding
+            wrapBase = 14,
+            wrapMax  = 22,
+            minTs    = 0.55,    // minimum text scale
+            maxTs    = 1.0,
+            tsBreak  = 12,      // chars above which scale starts dropping
+          } = opts;
+
+          const txt = String(label ?? "").replace(/\n/g, " ");
+          const len = txt.length;
+
+          // Heuristic box width
+          let w = padding + len * charW;
+          w = Math.max(minW, Math.min(maxW, w));
+
+          // wrap-count grows with box width
+          const wrap = Math.max(wrapBase, Math.min(wrapMax, Math.round(w * 3.2)));
+
+          // a-text width is slightly wider than box
+          const tw = w * 1.6;
+
+          // Reduce text scale for very long labels
+          let ts = maxTs;
+          if (len > tsBreak) {
+            ts = Math.max(minTs, maxTs - (len - tsBreak) * 0.04);
+          }
+
+          return {
+            w:    Number(w.toFixed(2)),
+            wrap,
+            tw:   Number(tw.toFixed(2)),
+            ts:   Number(ts.toFixed(2)),
+          };
+        }
+
+        // ============================================================
+        // LAYOUT BOTONES
+        // Arranges option buttons in a grid inside a container entity.
+        // Each option object may include:
+        //   label, action, param, bg, emissive, textColor, color,
+        //   w, tw, wrap, ts  (all optional; defaults applied when missing)
+        // ============================================================
+        function layoutBotones(cont, opciones, opts = {}) {
+          const {
+            maxCols = 4,
+            gapX    = 3.6,
+            gapY    = 1.6,
+            btnH    = 1.0,
+          } = opts;
+
+          clearEntity(cont);
+          const n = opciones.length;
+          if (n === 0) return { rows: 0, cols: 0, totalW: 0, totalH: 0 };
+
+          const cols    = Math.min(maxCols, n);
+          const rows    = Math.ceil(n / cols);
+          const totalW  = (cols - 1) * gapX;
+          const totalH  = (rows - 1) * gapY;
+
+          opciones.forEach((op, idx) => {
+            const col = idx % cols;
+            const row = Math.floor(idx / cols);
+            const x   = col * gapX - totalW / 2;
+            const y   = -(row * gapY) + totalH / 2;
+
+            const btnW    = op.w    || 3.2;
+            const textW   = op.tw   || (btnW * 1.5);
+            const wrapC   = op.wrap || 16;
+            const ts      = op.ts   || 1.0;      // text scale
+            const bgColor = op.bg   || "#1A1A2E";
+            const emColor = op.emissive || "#00E5FF";
+            const txtCol  = op.textColor || op.color || "#00E5FF";
+
+            // Wrapper entity
+            const btnEl = document.createElement("a-entity");
+            btnEl.setAttribute("position", `${x} ${y} 0`);
+            cont.appendChild(btnEl);
+
+            // Box (clickable)
+            const box = document.createElement("a-box");
+            box.setAttribute("width",    btnW);
+            box.setAttribute("height",   btnH);
+            box.setAttribute("depth",    0.06);
+            box.setAttribute("material",
+              `shader: flat; color: ${bgColor}; opacity: 0.95; emissive: ${emColor}; emissiveIntensity: 0.18`);
+            box.classList.add("ui-clickable");
+            box.setAttribute("data-action", op.action || "");
+            box.setAttribute("data-param",  String(op.param ?? op.label ?? ""));
+            btnEl.appendChild(box);
+
+            // Label text
+            const txt = document.createElement("a-text");
+            txt.setAttribute("value",      op.label || "");
+            txt.setAttribute("align",      "center");
+            txt.setAttribute("position",   "0 0 0.04");
+            txt.setAttribute("width",      textW);
+            txt.setAttribute("wrap-count", wrapC);
+            txt.setAttribute("color",      txtCol);
+            txt.setAttribute("baseline",   "center");
+            if (ts !== 1.0) {
+              txt.setAttribute("scale", `${ts} ${ts} ${ts}`);
+            }
+            btnEl.appendChild(txt);
+
+            // Hover feedback
+            box.addEventListener("mouseenter", () => {
+              box.setAttribute("material",
+                `shader: flat; color: #0a2040; opacity: 1; emissive: ${emColor}; emissiveIntensity: 0.55`);
+            });
+            box.addEventListener("mouseleave", () => {
+              box.setAttribute("material",
+                `shader: flat; color: ${bgColor}; opacity: 0.95; emissive: ${emColor}; emissiveIntensity: 0.18`);
+            });
+
+            // Click handler
+            box.addEventListener("click", () => {
+              dispatchQBAction(
+                box.getAttribute("data-action"),
+                box.getAttribute("data-param"),
+              );
+            });
+          });
+
+          return { rows, cols, totalW, totalH };
+        }
+
+        // ============================================================
+        // QUERY BUILDER – ACTION DISPATCHER
+        // ============================================================
+        function dispatchQBAction(action, param) {
+          switch (action) {
+            case "qb_op":      qb_selOp(param);       break;
+            case "qb_table":   qb_selTable(param);     break;
+            case "qb_col":     qb_selCol(param);       break;
+            case "qb_where":   qb_selWhere(param);     break;
+            case "qb_ob":      qb_selOrderBy(param);   break;
+            case "qb_skip":    qb_skip();              break;
+            case "qb_skip_ob": qb_skipOrderBy();       break;
+            case "qb_exec":    qb_ejecutar();          break;
+            case "qb_reset":   qb_reset();             break;
+            case "qb_open":    abrirQB();              break;
+            case "qb_close":   cerrarQB();             break;
+            default: break;
+          }
+        }
+
+        // ============================================================
+        // QUERY BUILDER – STATE FUNCTIONS
+        // ============================================================
+        function qb_reset() {
+          queryState = {
+            operation: null, table: null,
+            columns: [], wheres: [], whereValues: {}, orderBy: [],
+            step: 1,
+          };
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_selOp(op) {
+          queryState.operation = op;
+          queryState.step = 2;   // always advance to table selection
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_selTable(tableName) {
+          queryState.table   = tableName;
+          queryState.columns = [];
+          queryState.step    = 3;
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_selCol(c) {
+          if (c === "*") {
+            queryState.columns = ["*"];
+          } else {
+            if (queryState.columns.includes("*")) queryState.columns = [];
+            const idx = queryState.columns.indexOf(c);
+            if (idx >= 0) queryState.columns.splice(idx, 1);
+            else          queryState.columns.push(c);
+          }
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_skip() {
+          if (queryState.step === 3) queryState.step = 4;
+          else if (queryState.step === 4) queryState.step = 5;
+          else if (queryState.step === 5) queryState.step = 6;
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_selWhere(col) {
+          const idx = queryState.wheres.indexOf(col);
+          if (idx >= 0) queryState.wheres.splice(idx, 1);
+          else          queryState.wheres.push(col);
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_selOrderBy(col) {
+          const idx = queryState.orderBy.indexOf(col);
+          if (idx >= 0) queryState.orderBy.splice(idx, 1);
+          else          queryState.orderBy.push(col);
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        function qb_skipOrderBy() {
+          queryState.step = 6;
+          actualizarDisplaySQL();
+          renderQBOpciones();
+        }
+
+        async function qb_ejecutar() {
+          const s = queryState;
+          if (!s.table) return;
+
+          const params = new URLSearchParams();
+          if (s.columns.length > 0 && !s.columns.includes("*")) {
+            params.set("select", s.columns.join(","));
+          }
+          if (s.orderBy.length > 0) {
+            params.set("order", s.orderBy.map(c => `${c}.asc`).join(","));
+          }
+
+          const sqlEl = document.querySelector("#qb-sql");
+          if (sqlEl) sqlEl.setAttribute("value", "Ejecutando…");
+
+          const url = `${API_BASE}/${s.table}?${params.toString()}`;
+          try {
+            const res = await fetch(url, { headers: { Prefer: "count=exact" } });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const rows = await res.json();
+            const cr   = res.headers.get("content-range");
+            let total  = null;
+            if (cr && cr.includes("/")) {
+              const part = cr.split("/")[1];
+              if (part && part !== "*") total = Number(part);
+            }
+            const columns = buildAutoColumns(rows, MAX_COLS);
+            cache.set(s.table, { rows, columns, offset: 0, total: total ?? null });
+            selectedTable = s.table;
+            layoutTablesFromCache();
+            rerenderAllFromCache();
+            updatePagerButtons();
+            if (sqlEl) sqlEl.setAttribute("value",
+              `✓ ${rows.length} fila(s)${total != null ? " de " + total : ""}`);
+          } catch (e) {
+            console.error(e);
+            if (sqlEl) sqlEl.setAttribute("value", `ERROR: ${e.message}`);
+          }
+        }
+
+        // ============================================================
+        // QUERY BUILDER – SQL DISPLAY
+        // ============================================================
+        function actualizarDisplaySQL() {
+          const s     = queryState;
+          const sqlEl = document.querySelector("#qb-sql");
+          if (!sqlEl) return;
+
+          if (!s.operation) { sqlEl.setAttribute("value", ""); return; }
+
+          let sql = "";
+          if (s.operation === "SELECT") {
+            const cols = s.columns.length > 0 ? s.columns.join(", ") : "*";
+            const tbl  = s.table || "…";
+            sql = `SELECT ${cols} FROM ${tbl}`;
+            if (s.wheres.length > 0) {
+              sql += ` WHERE ${s.wheres.map(c => `${c} = ?`).join(" AND ")}`;
+            }
+            if (s.orderBy.length > 0) {
+              sql += ` ORDER BY ${s.orderBy.join(", ")} ASC`;
+            }
+          } else {
+            sql = `${s.operation} …`;
+          }
+          sqlEl.setAttribute("value", sql);
+        }
+
+        // ============================================================
+        // QUERY BUILDER – RENDER OPTIONS
+        // All steps that show buttons apply medirBotonPorTexto() for
+        // dynamic sizing, satisfying the "no overlapping labels" requirement.
+        // ============================================================
+        function renderQBOpciones() {
+          const cont    = document.querySelector("#qb-opciones");
+          const titleEl = document.querySelector("#qb-title");
+          if (!cont || !titleEl) return;
+
+          const s            = queryState;
+          let opciones       = [];
+          const extraButtons = [];
+
+          // ── STEP 1 · OPERATION (SELECT only) ───────────────────────
+          if (s.step === 1) {
+            titleEl.setAttribute("value", "PASO 1 · OPERACIÓN");
+            opciones = ["SELECT"].map(op => {
+              const dyn = medirBotonPorTexto(op, { minW: 3.5, maxW: 5.0 });
+              return {
+                label:     op,
+                action:    "qb_op",
+                param:     op,
+                emissive:  "#00E5FF",
+                textColor: "#00E5FF",
+                w:    dyn.w,
+                wrap: dyn.wrap,
+                tw:   dyn.tw,
+                ts:   dyn.ts,
+              };
+            });
+          }
+
+          // ── STEP 2 · TABLE SELECTION ────────────────────────────────
+          else if (s.step === 2) {
+            titleEl.setAttribute("value", "PASO 2 · TABLA");
+            opciones = TABLES.map(t => {
+              const label = t.name.toUpperCase();
+              const dyn   = medirBotonPorTexto(label, { minW: 3.1, maxW: 6.4 });
+              return {
+                label,
+                action:    "qb_table",
+                param:     t.name,
+                emissive:  s.table === t.name ? "#FFB700" : "#00E5FF",
+                textColor: s.table === t.name ? "#FFB700" : "#00E5FF",
+                w:    dyn.w,
+                wrap: dyn.wrap,
+                tw:   dyn.tw,
+                ts:   dyn.ts,
+              };
+            });
+          }
+
+          // ── STEP 3 · COLUMNS ────────────────────────────────────────
+          else if (s.step === 3) {
+            titleEl.setAttribute("value", "PASO 3 · COLUMNAS (selección múltiple)");
+            const cols = ["*", ...(schemasMock[s.table] || [])];
+            opciones = cols.map(c => {
+              const label = c.toUpperCase();
+              const dyn   = (c === "*")
+                ? { w: 3.0, wrap: 10, tw: 4.6, ts: 1.0 }
+                : medirBotonPorTexto(label, { minW: 3.1, maxW: 6.4 });
+              return {
+                label,
+                action:    "qb_col",
+                param:     c,
+                emissive:  s.columns.includes(c) ? "#FFB700" : "#00E5FF",
+                textColor: s.columns.includes(c) ? "#FFB700" : "#00E5FF",
+                w:    dyn.w,
+                wrap: dyn.wrap,
+                tw:   dyn.tw,
+                ts:   dyn.ts,
+              };
+            });
+            if (s.columns.length > 0) {
+              extraButtons.push({
+                label: "PASO 4 →", action: "qb_skip",
+                color: "#00E5FF", w: 5,
+              });
+            }
+          }
+
+          // ── STEP 4 · WHERE COLUMNS ──────────────────────────────────
+          else if (s.step === 4) {
+            titleEl.setAttribute("value", "PASO 4 · WHERE (columnas)");
+            const cols = schemasMock[s.table] || [];
+            opciones = cols.map(c => {
+              const label = c.toUpperCase();
+              const dyn   = medirBotonPorTexto(label, { minW: 3.1, maxW: 6.4 });
+              return {
+                label,
+                action:    "qb_where",
+                param:     c,
+                emissive:  s.wheres.includes(c) ? "#FF4081" : "#00E5FF",
+                textColor: s.wheres.includes(c) ? "#FF4081" : "#00E5FF",
+                w:    dyn.w,
+                wrap: dyn.wrap,
+                tw:   dyn.tw,
+                ts:   dyn.ts,
+              };
+            });
+            extraButtons.push({
+              label: "OMITIR WHERE →", action: "qb_skip",
+              color: "#94a3b8", w: 5.5,
+            });
+            if (s.wheres.length > 0) {
+              extraButtons.push({
+                label: "PASO 5 →", action: "qb_skip",
+                color: "#00E5FF", w: 5,
+              });
+            }
+          }
+
+          // ── STEP 5 · ORDER BY COLUMNS ───────────────────────────────
+          else if (s.step === 5) {
+            titleEl.setAttribute("value", "PASO 5 · ORDER BY");
+            const cols = schemasMock[s.table] || [];
+            opciones = cols.map(c => {
+              const label = c.toUpperCase();
+              const dyn   = medirBotonPorTexto(label, { minW: 3.1, maxW: 6.4 });
+              return {
+                label,
+                action:    "qb_ob",
+                param:     c,
+                emissive:  s.orderBy.includes(c) ? "#A0FF00" : "#00E5FF",
+                textColor: s.orderBy.includes(c) ? "#A0FF00" : "#00E5FF",
+                w:    dyn.w,
+                wrap: dyn.wrap,
+                tw:   dyn.tw,
+                ts:   dyn.ts,
+              };
+            });
+            extraButtons.push({
+              label: "OMITIR ORDER BY →", action: "qb_skip_ob",
+              color: "#94a3b8", w: 5.5,
+            });
+            if (s.orderBy.length > 0) {
+              extraButtons.push({
+                label: "PASO 6 →", action: "qb_skip_ob",
+                color: "#00E5FF", w: 5,
+              });
+            }
+          }
+
+          // ── STEP 6 · EXECUTE ─────────────────────────────────────────
+          else if (s.step === 6) {
+            titleEl.setAttribute("value", "PASO 6 · EJECUTAR QUERY");
+            opciones = [
+              {
+                label: "✓ EJECUTAR",  action: "qb_exec",
+                emissive: "#00FF88", textColor: "#00FF88", w: 5,
+              },
+              {
+                label: "✗ REINICIAR", action: "qb_reset",
+                emissive: "#FF4444", textColor: "#FF4444", w: 5,
+              },
+            ];
+          }
+
+          // Render main option buttons (3 per row for wider buttons)
+          layoutBotones(cont, opciones, { maxCols: 3, gapX: 4.4, gapY: 1.6 });
+
+          // Render extra action buttons (OMITIR / SIGUIENTE →)
+          renderExtraButtons(extraButtons);
+        }
+
+        // ============================================================
+        // RENDER EXTRA BUTTONS (at the bottom of the QB panel)
+        // ============================================================
+        function renderExtraButtons(extraButtons) {
+          const extraCont = document.querySelector("#qb-extras");
+          if (!extraCont) return;
+          clearEntity(extraCont);
+
+          const total  = extraButtons.length;
+          const gapX   = 6.2;
+          const offset = (total - 1) * gapX / 2;
+
+          extraButtons.forEach((eb, i) => {
+            const x   = i * gapX - offset;
+            const btn = document.createElement("a-entity");
+            btn.setAttribute("position", `${x} 0 0`);
+
+            const w   = eb.w || 5;
+            const col = eb.color || "#00E5FF";
+
+            const box = document.createElement("a-box");
+            box.setAttribute("width",  w);
+            box.setAttribute("height", 0.9);
+            box.setAttribute("depth",  0.06);
+            box.setAttribute("material",
+              `shader: flat; color: ${eb.bg || "#1A1A2E"}; emissive: ${col}; emissiveIntensity: 0.25`);
+            box.classList.add("ui-clickable");
+            box.setAttribute("data-action", eb.action || "");
+            box.setAttribute("data-param",  String(eb.param ?? eb.label ?? ""));
+            box.addEventListener("click", () =>
+              dispatchQBAction(box.getAttribute("data-action"), box.getAttribute("data-param")));
+            box.addEventListener("mouseenter", () =>
+              box.setAttribute("material",
+                `shader: flat; color: #0a2040; emissive: ${col}; emissiveIntensity: 0.6`));
+            box.addEventListener("mouseleave", () =>
+              box.setAttribute("material",
+                `shader: flat; color: ${eb.bg || "#1A1A2E"}; emissive: ${col}; emissiveIntensity: 0.25`));
+
+            const txt = document.createElement("a-text");
+            txt.setAttribute("value",      eb.label || "");
+            txt.setAttribute("align",      "center");
+            txt.setAttribute("position",   "0 0 0.04");
+            txt.setAttribute("width",      w * 1.5);
+            txt.setAttribute("wrap-count", 22);
+            txt.setAttribute("color",      col);
+            txt.setAttribute("baseline",   "center");
+
+            btn.appendChild(box);
+            btn.appendChild(txt);
+            extraCont.appendChild(btn);
+          });
+        }
+
+        // ============================================================
+        // QUERY BUILDER – OPEN / CLOSE
+        // ============================================================
+        function abrirQB() {
+          const panel = document.querySelector("#qb-panel");
+          if (!panel) return;
+          // Position the panel in front of the current rig position
+          const fwdZ = rigPos.z - 7;
+          panel.setAttribute("position", `${rigPos.x} ${rigPos.y} ${fwdZ}`);
+          panel.setAttribute("visible",  "true");
+          qb_reset();
+        }
+
+        function cerrarQB() {
+          const panel = document.querySelector("#qb-panel");
+          if (panel) panel.setAttribute("visible", "false");
+        }
+
+        // ============================================================
+        // INJECT CLOSE BUTTON INTO QB PANEL (after DOM is ready)
+        // ============================================================
+        function addQBCloseButton() {
+          const qbPanel  = document.querySelector("#qb-panel");
+          const closeEnt = document.createElement("a-entity");
+          closeEnt.setAttribute("position", "8.5 5.8 0.05");
+
+          const cBox = document.createElement("a-box");
+          cBox.setAttribute("width",  2.2);
+          cBox.setAttribute("height", 0.8);
+          cBox.setAttribute("depth",  0.06);
+          cBox.setAttribute("material",
+            "shader: flat; color: #1A1A2E; emissive: #FF4444; emissiveIntensity: 0.4");
+          cBox.classList.add("ui-clickable");
+          cBox.addEventListener("click", () => cerrarQB());
+          cBox.addEventListener("mouseenter", () =>
+            cBox.setAttribute("material",
+              "shader: flat; color: #2A1010; emissive: #FF4444; emissiveIntensity: 0.8"));
+          cBox.addEventListener("mouseleave", () =>
+            cBox.setAttribute("material",
+              "shader: flat; color: #1A1A2E; emissive: #FF4444; emissiveIntensity: 0.4"));
+
+          const cTxt = document.createElement("a-text");
+          cTxt.setAttribute("value",    "✕ CERRAR");
+          cTxt.setAttribute("align",    "center");
+          cTxt.setAttribute("position", "0 0 0.04");
+          cTxt.setAttribute("width",    3.5);
+          cTxt.setAttribute("color",    "#FF4444");
+          cTxt.setAttribute("baseline", "center");
+
+          closeEnt.appendChild(cBox);
+          closeEnt.appendChild(cTxt);
+          qbPanel.appendChild(closeEnt);
+        }
+
+        // ============================================================
+        // INITIALISATION
+        // ============================================================
+        async function init() {
+          addQBCloseButton();
+
+          // Pre-load all tables
+          for (const t of TABLES) {
+            selectedTable = t.name;
+            try { await loadSelectedPage(0); } catch (e) { console.warn("init fetch failed:", t.name, e); }
+          }
+          selectedTable = "estudiantes";
+          rerenderAllFromCache();
+          layoutTablesFromCache();
+          updatePagerButtons();
+          document.getElementById("hint").textContent =
+            "Listo. WASD=mover · Q/E=bajar/subir · Click en tabla o usa Query Builder.";
+        }
+
+        init();
+
+      </script>
+    </a-scene>
+  </body>
+</html>
